@@ -51,7 +51,7 @@ ALLOWED_NET_HOSTS = {
     "www.jivo.chat",
 }
 
-INJECTOR_VERSION = "1.0.4-linux-host.10"
+INJECTOR_VERSION = "1.0.4-linux-host.11"
 RELAY_SECRET = "linux-relay-sb"
 KEYS_PURCHASE = "__sb_linux_keys_purchase"
 
@@ -760,12 +760,14 @@ class TargetSession:
 
         if kind == "shared":
             # Linux Steam: RegisterForCurrentUserChanges often returns falsy.
-            # Push a best-effort user-snapshot so SuperNav can find the persona tab.
+            # Push a best-effort user-snapshot so SuperNav / checkout get the login.
+            # accountName = App.m_CurrentUser.strAccountName (login), NOT m_strPersonaName.
             await self.evaluate(
                 f"""
                 (() => {{
-                  if (window.__sb_linux_user_snap) return;
-                  window.__sb_linux_user_snap = true;
+                  const snapKey = {json.dumps(f"__sb_linux_user_snap_v{INJECTOR_VERSION}")};
+                  if (window[snapKey]) return;
+                  window[snapKey] = true;
                   const secret = {json.dumps(RELAY_SECRET)};
                   const steamId64 = (sid) => {{
                     if (sid == null) return undefined;
@@ -776,21 +778,35 @@ class TargetSession:
                     }} catch (_) {{}}
                     return undefined;
                   }};
+                  const readIdentity = () => {{
+                    const cu = window.App && App.m_CurrentUser;
+                    const cm = window.App && App.m_cm;
+                    const accountName = cu && typeof cu.strAccountName === 'string'
+                      ? cu.strAccountName.trim() : '';
+                    const personaName = cm && typeof cm.m_strPersonaName === 'string'
+                      ? cm.m_strPersonaName.trim() : '';
+                    const steamId = (cu && typeof cu.strSteamID === 'string' && cu.strSteamID.trim())
+                      || steamId64(cm && cm.m_steamid)
+                      || undefined;
+                    return {{ accountName, personaName, steamId }};
+                  }};
                   const post = () => {{
                     try {{
-                      const cm = window.App && App.m_cm;
-                      const persona = cm && typeof cm.m_strPersonaName === 'string'
-                        ? cm.m_strPersonaName.trim() : '';
-                      if (!persona) return false;
-                      const steamId = steamId64(cm && cm.m_steamid);
+                      const {{ accountName, personaName, steamId }} = readIdentity();
+                      // Need login for checkout; fall back to persona only if login missing.
+                      const login = accountName || personaName;
+                      if (!login) return false;
                       const bc = new BroadcastChannel('sb_cmd');
                       bc.postMessage({{
                         kind: 'user-snapshot',
-                        snapshot: {{ accountName: persona, personaName: persona, steamId }},
+                        snapshot: {{
+                          accountName: login,
+                          personaName: personaName || login,
+                          steamId,
+                        }},
                         __sbsec: secret,
                       }});
-                      // Also stash for catalogue bridge via host poll
-                      window.__sb_linux_identity = {{ accountName: persona, steamId }};
+                      window.__sb_linux_identity = {{ accountName: login, personaName, steamId }};
                       return true;
                     }} catch (_) {{ return false; }}
                   }};
@@ -843,7 +859,7 @@ class Host:
                 print(f"! bus fanout → {sess.title}: {e}")
 
     async def refresh_identity(self) -> None:
-        """Pull steamId/persona from SharedJSContext into host cache."""
+        """Pull steamId/account login from SharedJSContext into host cache."""
         load_identity_from_disk()
         for sess in list(self.sessions.values()):
             if sess.role != "shared" or sess.ws is None:
@@ -851,17 +867,26 @@ class Host:
             try:
                 info = await sess.evaluate(
                     """(() => {
+                      const cu = window.App && App.m_CurrentUser;
                       const cm = window.App && App.m_cm;
-                      if (!cm) return null;
-                      const sid = cm.m_steamid;
                       let steamId = null;
-                      if (sid != null) {
+                      if (cu && typeof cu.strSteamID === 'string' && cu.strSteamID.trim()) {
+                        steamId = cu.strSteamID.trim();
+                      } else if (cm && cm.m_steamid != null) {
+                        const sid = cm.m_steamid;
                         if (typeof sid === 'string' || typeof sid === 'number') steamId = String(sid);
                         else if (typeof sid.ConvertTo64BitString === 'function') steamId = sid.ConvertTo64BitString();
                         else if (sid.m_ulSteamID != null) steamId = String(sid.m_ulSteamID);
                       }
-                      const persona = typeof cm.m_strPersonaName === 'string' ? cm.m_strPersonaName.trim() : '';
-                      return { steamId, accountName: persona || null };
+                      const accountName = cu && typeof cu.strAccountName === 'string'
+                        ? cu.strAccountName.trim() : '';
+                      const personaName = cm && typeof cm.m_strPersonaName === 'string'
+                        ? cm.m_strPersonaName.trim() : '';
+                      return {
+                        steamId,
+                        accountName: accountName || personaName || null,
+                        personaName: personaName || null,
+                      };
                     })()"""
                 )
                 if isinstance(info, dict) and info.get("steamId"):
