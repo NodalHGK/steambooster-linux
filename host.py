@@ -51,7 +51,7 @@ ALLOWED_NET_HOSTS = {
     "www.jivo.chat",
 }
 
-INJECTOR_VERSION = "1.0.4-linux-host.8"
+INJECTOR_VERSION = "1.0.4-linux-host.9"
 RELAY_SECRET = "linux-relay-sb"
 KEYS_PURCHASE = "__sb_linux_keys_purchase"
 
@@ -497,6 +497,11 @@ class TargetSession:
         self._pending: dict[int, asyncio.Future] = {}
         self._injected = False
         self._task: asyncio.Task | None = None
+        self._nav_reinject_task: asyncio.Task | None = None
+        self._last_nav_at = 0.0
+
+    def inject_guard_key(self) -> str:
+        return f"__sb_linux_injected_{self.role}_v{INJECTOR_VERSION}"
 
     def _next_id(self) -> int:
         self._msg_id += 1
@@ -552,12 +557,41 @@ class TargetSession:
                 method = msg.get("method")
                 if method == "Runtime.bindingCalled":
                     asyncio.create_task(self._on_binding(msg.get("params") or {}))
+                elif method == "Page.frameNavigated":
+                    frame = (msg.get("params") or {}).get("frame") or {}
+                    # Subframes don't wipe the page world; only top-level nav does.
+                    if not frame.get("parentId"):
+                        self._schedule_reinject_after_nav(frame.get("url") or "")
                 elif method == "Inspector.detached":
                     break
         except asyncio.CancelledError:
             raise
         except Exception as e:
             print(f"! CDP reader {self.title}: {type(e).__name__}: {e}")
+
+    def _schedule_reinject_after_nav(self, url: str) -> None:
+        """Store/search SPA full navigations clear JS; same CDP target keeps _injected=True."""
+        self._injected = False
+        self._last_nav_at = time.time()
+        if self._nav_reinject_task and not self._nav_reinject_task.done():
+            self._nav_reinject_task.cancel()
+
+        async def _run() -> None:
+            # Let the document parse far enough for evaluate/guard to stick.
+            await asyncio.sleep(0.45)
+            if self.ws is None:
+                return
+            try:
+                await self.inject()
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                print(f"! reinject after nav ({self.role}/{self.title}): {e}")
+
+        self._nav_reinject_task = asyncio.create_task(_run(), name=f"reinject-{self.id[:8]}")
+        if url:
+            short = url if len(url) < 100 else url[:97] + "…"
+            print(f"↻ nav {self.role}: {short}")
 
     async def call(self, method: str, params: dict | None = None, timeout: float = 15.0) -> dict:
         assert self.ws is not None
@@ -686,25 +720,38 @@ class TargetSession:
 
         if kind == "front":
             # Catalogue SPA: only the native SteamBooster bridge (no store page-mods).
-            # Reload so React mounts with SteamBooster already defined (addScript
-            # covers the next document; evaluate alone is often too late).
             await self.evaluate(front_bridge_js())
+            has_sb = False
             try:
-                await self.call("Page.reload", {"ignoreCache": False}, timeout=10.0)
-            except Exception as e:
-                print(f"! front reload: {e}")
-            # Wait for document + re-assert bridge after reload
-            for _ in range(20):
-                await asyncio.sleep(0.25)
-                try:
-                    ready = await self.evaluate(
-                        "document.readyState === 'complete' || document.readyState === 'interactive'"
+                has_sb = bool(
+                    await self.evaluate(
+                        "!!(window.SteamBooster && window.SteamBooster.isSteamBooster)"
                     )
-                    if ready:
-                        break
-                except Exception:
-                    pass
-            await self.evaluate(front_bridge_js())
+                )
+            except Exception:
+                pass
+            # If bridge wasn't ready before first paint, one reload lets addScript
+            # run before the SPA. Skip reload when already present (avoids nav loops).
+            if not has_sb:
+                try:
+                    await self.call("Page.reload", {"ignoreCache": False}, timeout=10.0)
+                except Exception as e:
+                    print(f"! front reload: {e}")
+                for _ in range(20):
+                    await asyncio.sleep(0.25)
+                    try:
+                        ready = await self.evaluate(
+                            "document.readyState === 'complete' || document.readyState === 'interactive'"
+                        )
+                        if ready:
+                            break
+                    except Exception:
+                        pass
+                await self.evaluate(front_bridge_js())
+                # Re-stamp versioned guard wiped by reload
+                await self.evaluate(
+                    f"window[{json.dumps(self.inject_guard_key())}] = true;"
+                )
             self._injected = True
             print(f"✔ injected {kind} SteamBooster bridge ({self.title})")
             return
@@ -872,21 +919,29 @@ class Host:
                     self.sessions.pop(tid, None)
                     pending.append((t, role))
                     continue
+                sess.title = t.get("title") or sess.title
                 # Re-claim CDP binding (other DevTools sessions can steal it)
                 try:
                     await sess.call("Runtime.addBinding", {"name": "__sb_native"}, timeout=3.0)
                 except Exception:
                     pass
-                if role == "front":
-                    try:
+                # Full document navigations (Steam search → /app/) wipe JS while the
+                # CDP target id stays the same — detect missing inject guard and repair.
+                try:
+                    if role == "front":
                         has = await sess.evaluate(
                             "!!(window.SteamBooster && window.SteamBooster.isSteamBooster)"
                         )
-                        if not has:
-                            sess._injected = False
-                            await sess.inject()
-                    except Exception as e:
-                        print(f"! front re-inject: {e}")
+                    else:
+                        has = await sess.evaluate(
+                            f"!!window[{json.dumps(sess.inject_guard_key())}]"
+                        )
+                    if not has:
+                        print(f"↻ missing inject on {role} title={sess.title!r} — reinject")
+                        sess._injected = False
+                        await sess.inject()
+                except Exception as e:
+                    print(f"! inject check {role}: {e}")
                 continue
             pending.append((t, role))
 
