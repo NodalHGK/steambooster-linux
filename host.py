@@ -51,7 +51,7 @@ ALLOWED_NET_HOSTS = {
     "www.jivo.chat",
 }
 
-INJECTOR_VERSION = "1.0.4-linux-host.9"
+INJECTOR_VERSION = "1.0.4-linux-host.10"
 RELAY_SECRET = "linux-relay-sb"
 KEYS_PURCHASE = "__sb_linux_keys_purchase"
 
@@ -926,19 +926,46 @@ class Host:
                 except Exception:
                     pass
                 # Full document navigations (Steam search → /app/) wipe JS while the
-                # CDP target id stays the same — detect missing inject guard and repair.
+                # CDP target id stays the same — detect missing/broken inject and repair.
+                # Guard alone is not enough: dual-host races can teardown the framework
+                # while leaving __sb_linux_injected_* set (no Пополнить after Steam restart).
+                # Do NOT key off window.sb.ui — this build keeps the public surface on the
+                # plugin scope; global sb often only exposes plugins.register.
                 try:
                     if role == "front":
-                        has = await sess.evaluate(
+                        healthy = await sess.evaluate(
                             "!!(window.SteamBooster && window.SteamBooster.isSteamBooster)"
                         )
+                    elif role == "shared":
+                        healthy = await sess.evaluate(
+                            f"!!window[{json.dumps(sess.inject_guard_key())}] && !!window.__sb_relay_started"
+                        )
+                    elif role == "main":
+                        healthy = await sess.evaluate(
+                            f"!!window[{json.dumps(sess.inject_guard_key())}] && "
+                            "!!document.querySelector('[data-booster-btn], .sb-btn-deposit')"
+                        )
                     else:
-                        has = await sess.evaluate(
+                        healthy = await sess.evaluate(
                             f"!!window[{json.dumps(sess.inject_guard_key())}]"
                         )
-                    if not has:
-                        print(f"↻ missing inject on {role} title={sess.title!r} — reinject")
+                    if not healthy:
+                        print(f"↻ missing/broken inject on {role} title={sess.title!r} — reinject")
                         sess._injected = False
+                        try:
+                            await sess.evaluate(
+                                f"""
+                                (() => {{
+                                  try {{ window.__sb_internal && window.__sb_internal.teardown && window.__sb_internal.teardown(); }} catch (_) {{}}
+                                  try {{ delete window[{json.dumps(sess.inject_guard_key())}]; }} catch (_) {{}}
+                                  for (const key of Object.keys(window)) {{
+                                    if (key.startsWith("__sb_linux_injected_")) try {{ delete window[key]; }} catch (_) {{}}
+                                  }}
+                                }})()
+                                """
+                            )
+                        except Exception:
+                            pass
                         await sess.inject()
                 except Exception as e:
                     print(f"! inject check {role}: {e}")

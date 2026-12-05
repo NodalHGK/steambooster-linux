@@ -5,21 +5,44 @@ set -eu
 ROOT="${XDG_DATA_HOME:-$HOME/.local/share}/steambooster"
 LOG="$ROOT/host.log"
 PY="$ROOT/.venv/bin/python"
+PIDFILE="$ROOT/host.pid"
 
 if [ ! -x "$PY" ] || [ ! -f "$ROOT/host.py" ]; then
   echo "SteamBooster Linux не установлен. Запусти install.sh из репозитория." >&2
   exit 1
 fi
 
-# Single instance
-if pgrep -f "$ROOT/host.py" >/dev/null 2>&1; then
-  echo "SteamBooster host уже запущен (pid $(pgrep -f "$ROOT/host.py" | head -n1))"
-  exit 0
+mkdir -p "$ROOT"
+
+alive_pid() {
+  pid="$1"
+  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
+# Single instance: prefer pidfile; also catch orphans started as `python -u host.py`
+if [ -f "$PIDFILE" ]; then
+  old="$(cat "$PIDFILE" 2>/dev/null || true)"
+  if alive_pid "$old"; then
+    echo "SteamBooster host уже запущен (pid $old)"
+    exit 0
+  fi
+  rm -f "$PIDFILE"
 fi
 
-mkdir -p "$ROOT"
+# Orphans: absolute path OR relative host.py from this install's venv
+orphans="$(pgrep -f "$ROOT/host\\.py" 2>/dev/null || true)"
+orphans="$orphans $(pgrep -f "$ROOT/\\.venv/bin/python -u host\\.py" 2>/dev/null || true)"
+for opid in $orphans; do
+  if alive_pid "$opid"; then
+    echo "SteamBooster host уже запущен (pid $opid)"
+    echo "$opid" >"$PIDFILE"
+    exit 0
+  fi
+done
+
 : >"$LOG"
 cd "$ROOT"
 setsid env PYTHONUNBUFFERED=1 "$PY" -u "$ROOT/host.py" >>"$LOG" 2>&1 </dev/null &
+echo $! >"$PIDFILE"
 echo "SteamBooster Linux host started, pid $!"
 echo "log: $LOG"
