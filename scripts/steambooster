@@ -1,0 +1,25 @@
+#!/bin/sh
+# Launch the SteamBooster Linux CDP host in the background.
+set -eu
+
+ROOT="${XDG_DATA_HOME:-$HOME/.local/share}/steambooster"
+LOG="$ROOT/host.log"
+PY="$ROOT/.venv/bin/python"
+
+if [ ! -x "$PY" ] || [ ! -f "$ROOT/host.py" ]; then
+  echo "SteamBooster Linux не установлен. Запусти install.sh из репозитория." >&2
+  exit 1
+fi
+
+# Single instance
+if pgrep -f "$ROOT/host.py" >/dev/null 2>&1; then
+  echo "SteamBooster host уже запущен (pid $(pgrep -f "$ROOT/host.py" | head -n1))"
+  exit 0
+fi
+
+mkdir -p "$ROOT"
+: >"$LOG"
+cd "$ROOT"
+setsid env PYTHONUNBUFFERED=1 "$PY" -u "$ROOT/host.py" >>"$LOG" 2>&1 </dev/null &
+echo "SteamBooster Linux host started, pid $!"
+echo "log: $LOG"
