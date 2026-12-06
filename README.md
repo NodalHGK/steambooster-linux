@@ -9,6 +9,12 @@
 Открытый JS (MIT):  
 [STEAMBALANCE/booster-framework](https://github.com/STEAMBALANCE/booster-framework) · [STEAMBALANCE/booster-plugins](https://github.com/STEAMBALANCE/booster-plugins)
 
+### Что нового
+
+- После `./install.sh` — ярлык **SteamBooster** в меню приложений и на рабочем столе  
+- Иконка в **системном трее**, ПКМ: **Перезапустить** / **Выйти**  
+- Терминал нужен только для установки и отладки (`steambooster`, `host.log`)
+
 ---
 
 ## Что работает
@@ -17,6 +23,7 @@
 - Page-mods Store (addfunds / каталог-кнопка в nav)  
 - **Каталог игр** на `steambalance.cc` через мост `window.SteamBooster`  
 - Native bridge: `net_fetch`, configs, bus, store country, purchaseKey  
+- Запуск **с иконки** + **иконка в трее** (Перезапустить / Выйти)
 
 Может отличаться от Windows: часть native-only фич, автообновление манифеста, точное поведение shell.
 
@@ -28,33 +35,37 @@
 - Установленный **Steam** (нативный пакет предпочтительнее Flatpak)  
 - **Python 3.10+** с модулем `venv`  
 - Доступ к `http://127.0.0.1:8080` (CDP Steam CEF)  
+- Для трея: **PyGObject** + **AppIndicator** (Ayatana или классический)
 
 ### Пакеты по дистрибутивам
 
 **Arch / EndeavourOS / Manjaro**
 
 ```bash
-sudo pacman -S steam python python-pip
+sudo pacman -S steam python python-pip python-gobject libappindicator
+# альтернатива трею: libayatana-appindicator
 ```
 
 **Debian / Ubuntu / Linux Mint**
 
 ```bash
 sudo apt update
-sudo apt install steam-installer python3 python3-venv python3-pip
-# либо: steam-devices + steam из репозитория Valve
+sudo apt install steam-installer python3 python3-venv python3-pip \
+  python3-gi gir1.2-appindicator3-0.1
+# либо: gir1.2-ayatanaappindicator3-0.1
 ```
 
 **Fedora**
 
 ```bash
-sudo dnf install steam python3 python3-pip
+sudo dnf install steam python3 python3-pip python3-gobject libappindicator-gtk3
 ```
 
 **openSUSE**
 
 ```bash
-sudo zypper install steam python3 python3-pip python3-venv
+sudo zypper install steam python3 python3-pip python3-venv \
+  python3-gobject typelib-1_0-AppIndicator3-0_1
 ```
 
 Steam из Flatpak обычно тоже можно, но пути CEF-маркеров другие — см. [Flatpak](#flatpak-steam).
@@ -70,8 +81,7 @@ chmod +x install.sh scripts/steambooster
 ./install.sh
 ```
 
-
-Скрипт положит файлы в `~/.local/share/steambooster`, создаст venv, поставит `requests` / `websockets`, установит лаунчер в `~/.local/bin/steambooster` и создаст маркеры:
+Скрипт положит файлы в `~/.local/share/steambooster`, создаст venv, поставит `requests` / `websockets`, установит лаунчер в `~/.local/bin/steambooster`, ярлык в меню приложений (и на рабочий стол, если есть `~/Desktop`), иконки и маркеры:
 
 - `~/.local/share/Steam/.cef-enable-remote-debugging`
 - `~/.steam/steam/.cef-enable-remote-debugging`
@@ -86,27 +96,34 @@ echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc   # или ~/.zshrc / c
 
 ## Запуск
 
-1. Полностью закрой Steam (`killall steam` при необходимости).  
-2. Запусти хост:
+Обычный способ — **без терминала**:
+
+1. Если Steam уже когда-то запускался без CDP — один раз полностью закрой его.  
+2. Открой **SteamBooster** из меню приложений или с ярлыка на рабочем столе.  
+3. В трее появится иконка SteamBooster.  
+4. В клиенте Steam должны появиться кнопки Booster.
+
+### Меню трея (ПКМ)
+
+| Пункт | Действие |
+|--------|----------|
+| **Перезапустить** | Перезапуск CDP-хоста (новый inject) |
+| **Выйти** | Остановить хост и убрать иконку из трея |
+
+Запасной запуск из терминала:
 
 ```bash
 steambooster
-```
-
-3. Хост сам стартует Steam с CEF debugging, если CDP ещё не поднят. Лог:
-
-```bash
 tail -f ~/.local/share/steambooster/host.log
 ```
 
 Ожидай строки вроде `✔ CDP`, `✔ injected shared/main/web`.
 
-4. В клиенте Steam должны появиться кнопки Booster.
-
-Остановка хоста:
+Остановка из терминала:
 
 ```bash
 pkill -f "$HOME/.local/share/steambooster/host.py"
+pkill -f "$HOME/.local/share/steambooster/tray.py"
 ```
 
 ---
@@ -136,8 +153,8 @@ flatpak override --user com.valvesoftware.Steam --share=network
 cd steambooster-linux
 git pull
 ./install.sh
-pkill -f "$HOME/.local/share/steambooster/host.py" || true
-steambooster
+# ПКМ по трею → Выйти  (или pkill host/tray)
+# снова открой SteamBooster из меню
 ```
 
 ---
@@ -146,8 +163,12 @@ steambooster
 
 ```bash
 pkill -f "$HOME/.local/share/steambooster/host.py" || true
+pkill -f "$HOME/.local/share/steambooster/tray.py" || true
 rm -f ~/.local/bin/steambooster
+rm -f ~/.local/share/applications/steambooster.desktop
+rm -f ~/Desktop/steambooster.desktop "$HOME/Рабочий стол/steambooster.desktop" 2>/dev/null
 rm -rf ~/.local/share/steambooster
+rm -f ~/.local/share/icons/hicolor/*/apps/steambooster.png
 # маркеры CEF можно оставить или удалить:
 # rm -f ~/.local/share/Steam/.cef-enable-remote-debugging ~/.steam/steam/.cef-enable-remote-debugging
 ```
@@ -167,13 +188,17 @@ Bridge: `Runtime.addBinding('__sb_native')` → Python → `window.__sb_resolve`
 
 Версии бандлов в этом релизе: framework `1.0.4`, checkout `1.0.9`, addfunds `1.0.10`, rateaccount `1.0.6`.
 
+Лаунчер `steambooster` поднимает `host.py` (CDP) и `tray.py` (AppIndicator). Трей использует системный `python3` + GI; хост — venv с `requests`/`websockets`.
+
 ---
 
 ## Troubleshooting
 
 | Симптом | Что сделать |
 |---------|-------------|
-| Нет CDP на `:8080` | Закрой Steam, снова `steambooster`; проверь маркеры `.cef-enable-remote-debugging` |
+| Нет иконки в меню | `./install.sh` ещё раз; проверь `~/.local/share/applications/steambooster.desktop` |
+| Нет иконки в трее | Поставь AppIndicator (см. пакеты выше), затем снова открой SteamBooster |
+| Нет CDP на `:8080` | Закрой Steam, снова открой SteamBooster; проверь маркеры `.cef-enable-remote-debugging` |
 | Нет кнопок | Смотри `host.log` на `injected main`; не подключай лишний DevTools к тем же target’ам |
 | Каталог: `tickets_count` | Нужен хост ≥ `1.0.4-linux-host.8` с front-мостом; переустанови и перезапусти |
 | `bus.publish` warnings | Часто безвредны при старте до подписки плагинов |

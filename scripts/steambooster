@@ -1,11 +1,13 @@
 #!/bin/sh
-# Launch the SteamBooster Linux CDP host in the background.
+# Launch SteamBooster Linux host + tray (desktop / CLI).
 set -eu
 
 ROOT="${XDG_DATA_HOME:-$HOME/.local/share}/steambooster"
 LOG="$ROOT/host.log"
 PY="$ROOT/.venv/bin/python"
-PIDFILE="$ROOT/host.pid"
+HOST_PIDFILE="$ROOT/host.pid"
+TRAY_PIDFILE="$ROOT/tray.pid"
+TRAY_PY="$ROOT/tray.py"
 
 if [ ! -x "$PY" ] || [ ! -f "$ROOT/host.py" ]; then
   echo "SteamBooster Linux не установлен. Запусти install.sh из репозитория." >&2
@@ -19,30 +21,83 @@ alive_pid() {
   [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
 }
 
-# Single instance: prefer pidfile; also catch orphans started as `python -u host.py`
-if [ -f "$PIDFILE" ]; then
-  old="$(cat "$PIDFILE" 2>/dev/null || true)"
-  if alive_pid "$old"; then
-    echo "SteamBooster host уже запущен (pid $old)"
-    exit 0
+host_running() {
+  if [ -f "$HOST_PIDFILE" ]; then
+    old="$(cat "$HOST_PIDFILE" 2>/dev/null || true)"
+    if alive_pid "$old"; then
+      return 0
+    fi
+    rm -f "$HOST_PIDFILE"
   fi
-  rm -f "$PIDFILE"
+  orphans="$(pgrep -f "$ROOT/host\\.py" 2>/dev/null || true)"
+  orphans="$orphans $(pgrep -f "$ROOT/\\.venv/bin/python -u host\\.py" 2>/dev/null || true)"
+  for opid in $orphans; do
+    if alive_pid "$opid"; then
+      echo "$opid" >"$HOST_PIDFILE"
+      return 0
+    fi
+  done
+  return 1
+}
+
+tray_running() {
+  if [ -f "$TRAY_PIDFILE" ]; then
+    old="$(cat "$TRAY_PIDFILE" 2>/dev/null || true)"
+    if alive_pid "$old"; then
+      return 0
+    fi
+    rm -f "$TRAY_PIDFILE"
+  fi
+  orphans="$(pgrep -f "$ROOT/tray\\.py" 2>/dev/null || true)"
+  for opid in $orphans; do
+    if alive_pid "$opid"; then
+      echo "$opid" >"$TRAY_PIDFILE"
+      return 0
+    fi
+  done
+  return 1
+}
+
+start_host() {
+  if host_running; then
+    return 0
+  fi
+  : >"$LOG"
+  cd "$ROOT"
+  setsid env PYTHONUNBUFFERED=1 "$PY" -u "$ROOT/host.py" >>"$LOG" 2>&1 </dev/null &
+  echo $! >"$HOST_PIDFILE"
+  echo "SteamBooster host started, pid $!"
+  echo "log: $LOG"
+}
+
+start_tray() {
+  if tray_running; then
+    return 0
+  fi
+  if [ ! -f "$TRAY_PY" ]; then
+    echo "Нет tray.py — только host. Переустанови через install.sh." >&2
+    return 1
+  fi
+  # System GI modules (AppIndicator); venv python often lacks system site-packages
+  SYS_PY="$(command -v python3)"
+  cd "$ROOT"
+  setsid env STEAMBOOSTER_ROOT="$ROOT" PYTHONUNBUFFERED=1 \
+    "$SYS_PY" -u "$TRAY_PY" >>"$LOG" 2>&1 </dev/null &
+  echo $! >"$TRAY_PIDFILE"
+  echo "SteamBooster tray started, pid $!"
+}
+
+# If both already up — quiet success for desktop double-clicks
+if host_running && tray_running; then
+  echo "SteamBooster уже запущен (host + tray)"
+  if command -v notify-send >/dev/null 2>&1; then
+    notify-send -a SteamBooster "SteamBooster" "Уже запущен" 2>/dev/null || true
+  fi
+  exit 0
 fi
 
-# Orphans: absolute path OR relative host.py from this install's venv
-orphans="$(pgrep -f "$ROOT/host\\.py" 2>/dev/null || true)"
-orphans="$orphans $(pgrep -f "$ROOT/\\.venv/bin/python -u host\\.py" 2>/dev/null || true)"
-for opid in $orphans; do
-  if alive_pid "$opid"; then
-    echo "SteamBooster host уже запущен (pid $opid)"
-    echo "$opid" >"$PIDFILE"
-    exit 0
-  fi
-done
-
-: >"$LOG"
-cd "$ROOT"
-setsid env PYTHONUNBUFFERED=1 "$PY" -u "$ROOT/host.py" >>"$LOG" 2>&1 </dev/null &
-echo $! >"$PIDFILE"
-echo "SteamBooster Linux host started, pid $!"
-echo "log: $LOG"
+start_host
+if ! start_tray; then
+  echo "Трей не стартовал (нужны python-gobject + libappindicator / Ayatana)." >&2
+  echo "Host всё равно работает. ПКМ-меню будет после установки пакетов и повторного steambooster." >&2
+fi

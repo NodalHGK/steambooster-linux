@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=SteamBooster
+GenericName=SteamBooster Linux
+Comment=Неофициальный Linux-хост SteamBooster (SteamBalance)
+Exec=steambooster
+Icon=steambooster
+Terminal=false
+Categories=Game;Network;
+Keywords=steam;booster;steambalance;
+StartupNotify=false
+X-GNOME-UsesNotifications=true
