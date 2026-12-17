@@ -3,8 +3,8 @@
 
 Injects:
   - SharedJSContext  → framework with contextKind=shared (relay only)
-  - Steam / SP Desktop → framework + checkout/rateaccount (contextKind=main)
-  - store/community/help → framework + addfunds (contextKind=web)
+  - Steam / SP Desktop → framework + checkout/rateaccount/addfunds/skins/viral (main)
+  - store/community/help → framework + addfunds/skins (contextKind=web)
   - steambalance.cc → window.SteamBooster bridge (catalogue / front SPA)
 
 Native bridge via Runtime.addBinding('__sb_native') → Python ops → __sb_resolve.
@@ -36,10 +36,12 @@ STEAM_LINK = Path.home() / ".steam" / "steam"
 CDP_HTTP = "http://127.0.0.1:8080"
 CDP_JSON = f"{CDP_HTTP}/json"
 
-FRAMEWORK = (BASE / "booster-framework-1.0.4.js").read_text("utf-8")
-CHECKOUT = (BASE / "booster-checkout-1.0.9.js").read_text("utf-8")
-ADDFUNDS = (BASE / "booster-addfunds-1.0.10.js").read_text("utf-8")
-RATEACCOUNT = (BASE / "booster-rateaccount-1.0.6.js").read_text("utf-8")
+FRAMEWORK = (BASE / "booster-framework-1.0.7.js").read_text("utf-8")
+CHECKOUT = (BASE / "booster-checkout-1.0.14.js").read_text("utf-8")
+ADDFUNDS = (BASE / "booster-addfunds-1.0.12.js").read_text("utf-8")
+RATEACCOUNT = (BASE / "booster-rateaccount-1.0.8.js").read_text("utf-8")
+SKINS = (BASE / "booster-skins-0.1.11.js").read_text("utf-8")
+VIRAL = (BASE / "booster-viral-1.0.0.js").read_text("utf-8")
 
 HTTP = requests.Session()
 HTTP.trust_env = False
@@ -51,9 +53,12 @@ ALLOWED_NET_HOSTS = {
     "www.jivo.chat",
 }
 
-INJECTOR_VERSION = "1.0.4-linux-host.11"
+INJECTOR_VERSION = "1.0.7-linux-host.15"
 RELAY_SECRET = "linux-relay-sb"
 KEYS_PURCHASE = "__sb_linux_keys_purchase"
+TOPUP_OPEN = "__sb_linux_topup_open"
+RATE_ACCOUNT_DATA = "__sb_linux_rate_account_data"
+FRIENDS_DATA = "__sb_linux_friends_data"
 
 # Best-effort Steam identity for steambalance.cc (catalogue) bridge
 _IDENTITY: dict[str, Any] = {"steamId": None, "country": None, "accountName": None}
@@ -139,7 +144,7 @@ def list_targets() -> list[dict]:
     return r.json()
 
 
-def classify(t: dict) -> str | None:
+def classify(t: dict, prev_role: str | None = None) -> str | None:
     url = (t.get("url") or "").lower()
     title = t.get("title") or ""
     ttype = t.get("type") or ""
@@ -152,6 +157,15 @@ def classify(t: dict) -> str | None:
     # Catalogue / front SPA needs window.SteamBooster, not store page-mods.
     blob = f"{url} {title}".lower()
     if "steambalance.cc" in blob or "steambalance.gg" in blob:
+        return "front"
+    # Keep front only while URL is still blank/data during SPA boot. Do NOT key
+    # off the lagged CDP title — it can stay «Пополнение…» after navigating to
+    # steamcommunity and would wrongly keep role=front on market pages.
+    if prev_role == "front" and (
+        url.startswith("about:blank")
+        or url.startswith("data:text/html")
+        or url == ""
+    ):
         return "front"
     if any(
         h in url
@@ -174,7 +188,7 @@ def classify(t: dict) -> str | None:
 def plugins_for(kind: str) -> list[dict]:
     checkout = {
         "id": "booster-checkout",
-        "version": "1.0.9",
+        "version": "1.0.14",
         "apiVersion": 1,
         "contextKinds": ["main"],
         "required": True,
@@ -186,11 +200,12 @@ def plugins_for(kind: str) -> list[dict]:
             "booster-addfunds.keys.request",
             "booster-addfunds.keys.purchase",
             "booster-addfunds.keys.config.request",
+            "booster-skins.order.created",
         ],
     }
     rate = {
         "id": "booster-rateaccount",
-        "version": "1.0.6",
+        "version": "1.0.8",
         "apiVersion": 1,
         "contextKinds": ["main"],
         "required": True,
@@ -198,7 +213,7 @@ def plugins_for(kind: str) -> list[dict]:
     }
     addfunds = {
         "id": "booster-addfunds",
-        "version": "1.0.10",
+        "version": "1.0.12",
         "apiVersion": 1,
         "contextKinds": ["web", "main"],
         "urlPatterns": [r"^https://store\.steampowered\.com(/.*)?$"],
@@ -214,13 +229,31 @@ def plugins_for(kind: str) -> list[dict]:
             "booster-checkout.keys.config",
         ],
     }
+    skins = {
+        "id": "booster-skins",
+        "version": "0.1.11",
+        "apiVersion": 1,
+        "contextKinds": ["web", "main"],
+        "urlPatterns": [r"^https://steamcommunity\.com(/.*)?$"],
+        "required": True,
+        "grantedCapabilities": ["ui", "steam", "configs", "pages", "net", "bus"],
+        "allowedHosts": ["steambalance.cc", "www.steambalance.cc"],
+    }
+    viral = {
+        "id": "booster-viral",
+        "version": "1.0.0",
+        "apiVersion": 1,
+        "contextKinds": ["main"],
+        "required": True,
+        "grantedCapabilities": ["ui", "steam"],
+    }
     if kind == "shared":
-        return [checkout, rate, addfunds]  # listed but not drained in shared
+        return [checkout, rate, addfunds, skins, viral]  # listed but not drained in shared
     if kind == "main":
         # addfunds Main install registers store-nav menu item via relay
-        return [checkout, rate, addfunds]
+        return [checkout, rate, addfunds, skins, viral]
     if kind == "web":
-        return [addfunds]
+        return [addfunds, skins]
     if kind == "front":
         return []
     return []
@@ -234,8 +267,11 @@ def manifest_js(kind: str) -> str:
         "relaySecret": RELAY_SECRET,
     }
     if kind == "main":
-        # Lets host.purchase_key call into checkout's external-purchase pipeline.
+        # Lets host.purchase_key / open_topup / rate / friends call into framework.
         sec["keysPurchase"] = KEYS_PURCHASE
+        sec["topupOpen"] = TOPUP_OPEN
+        sec["rateAccountData"] = RATE_ACCOUNT_DATA
+        sec["friendsData"] = FRIENDS_DATA
     manifest = {
         "injectorVersion": INJECTOR_VERSION,
         "contextKind": ctx,
@@ -287,8 +323,8 @@ def front_bridge_js() -> str:
     sid = json.dumps(setup_id())
     return f"""
 (() => {{
-  if (window.__sb_linux_front_v8) return;
-  window.__sb_linux_front_v8 = true;
+  if (window.__sb_linux_front_v10) return;
+  window.__sb_linux_front_v10 = true;
   window.__SB_BOOSTER_UUID__ = {sid};
   const pending = new Map();
   let rid = 1;
@@ -306,12 +342,15 @@ def front_bridge_js() -> str:
   function call(op, args) {{
     return new Promise((resolve, reject) => {{
       const requestId = rid++;
+      // Rate/friends collection can take ~35s + CDP transfer of a large payload.
+      const waitMs = (op === 'get_rate_account_data' || op === 'get_friends' || op === 'get_friend_data')
+        ? 90000 : 30000;
       const t = setTimeout(() => {{
         if (pending.has(requestId)) {{
           pending.delete(requestId);
           reject(new Error('sb: мост молчит'));
         }}
-      }}, 30000);
+      }}, waitMs);
       pending.set(requestId, {{
         resolve: (v) => {{ clearTimeout(t); resolve(v); }},
         reject: (e) => {{ clearTimeout(t); reject(e); }},
@@ -350,6 +389,33 @@ def front_bridge_js() -> str:
         return await call('purchase_key', {{ itemId, gameName }});
       }} catch (e) {{
         return {{ ok: false, error: 'order-failed', message: String(e && e.message || e) }};
+      }}
+    }},
+    openTopup: async (amount) => {{
+      try {{
+        const args = (typeof amount === 'number' && Number.isFinite(amount)) ? {{ amount }} : {{}};
+        return await call('open_topup', args);
+      }} catch (e) {{
+        return {{ ok: false, error: 'failed', message: String(e && e.message || e) }};
+      }}
+    }},
+    getRateAccountData: async () => {{
+      return await call('get_rate_account_data', {{}});
+    }},
+    getFriends: async () => {{
+      return await call('get_friends', {{}});
+    }},
+    getFriendData: async (steamId) => {{
+      return await call('get_friend_data', {{ steamId }});
+    }},
+    openFriendChat: async (steamId, message) => {{
+      try {{
+        return await call('open_friend_chat', {{
+          steamId,
+          message: (typeof message === 'string' ? message : undefined),
+        }});
+      }} catch (e) {{
+        return {{ ok: false, error: String(e && e.message || e) }};
       }}
     }},
   }};
@@ -521,13 +587,15 @@ class TargetSession:
         await self.call("Page.enable")
         # Binding must exist before framework runs
         await self.call("Runtime.addBinding", {"name": "__sb_native"})
-        # Persist binding + SteamBooster shim on every new document. Catalogue SPA
-        # crashes if SteamBooster is missing at first paint (tickets_count).
+        # Persist host mark on every document. Full SteamBooster bridge only on
+        # front (steambalance.cc) — injecting it into store/community made the SPA
+        # call getRateAccountData from a web session and race the main CDP pipe.
+        ondoc = "window.__sb_linux_host=true;"
+        if self.role == "front":
+            ondoc += "\n" + front_bridge_js()
         await self.call(
             "Page.addScriptToEvaluateOnNewDocument",
-            {
-                "source": "window.__sb_linux_host=true;\n" + front_bridge_js(),
-            },
+            {"source": ondoc},
         )
 
     async def close(self) -> None:
@@ -608,7 +676,7 @@ class TargetSession:
             raise RuntimeError(f"{method}: {msg['error']}")
         return msg.get("result") or {}
 
-    async def evaluate(self, expression: str, await_promise: bool = False) -> Any:
+    async def evaluate(self, expression: str, await_promise: bool = False, timeout: float = 30.0) -> Any:
         result = await self.call(
             "Runtime.evaluate",
             {
@@ -616,7 +684,7 @@ class TargetSession:
                 "awaitPromise": await_promise,
                 "returnByValue": True,
             },
-            timeout=30.0,
+            timeout=timeout,
         )
         if result.get("exceptionDetails"):
             exc = result["exceptionDetails"]
@@ -657,6 +725,16 @@ class TargetSession:
         try:
             if op == "purchase_key" and _HOST is not None:
                 result = await _HOST.purchase_key(args or {})
+            elif op == "open_topup" and _HOST is not None:
+                result = await _HOST.open_topup(args or {})
+            elif op == "get_rate_account_data" and _HOST is not None:
+                result = await _HOST.get_rate_account_data()
+            elif op == "get_friends" and _HOST is not None:
+                result = await _HOST.get_friends()
+            elif op == "get_friend_data" and _HOST is not None:
+                result = await _HOST.get_friend_data(args or {})
+            elif op == "open_friend_chat" and _HOST is not None:
+                result = await _HOST.open_friend_chat(args or {})
             elif op == "get_steam_identity" and _HOST is not None:
                 await _HOST.refresh_identity()
                 result = handle_bridge(op, args, plugin_id)
@@ -679,16 +757,39 @@ class TargetSession:
         resp = {"ok": ok, "result": result}
         if not ok:
             resp = {"ok": False, "error": error or "bridge error"}
-        # Resolve in page
-        expr = f"window.__sb_resolve && window.__sb_resolve({json.dumps(request_id)}, {json.dumps(resp)});"
+        # Resolve in page via callFunctionOn so large rate/friends payloads are
+        # CDP-arguments (not a 400KB source string). Old 5s evaluate timeout →
+        # SPA «мост молчит» / «только в SteamBooster».
+        resolve_timeout = 60.0 if op in (
+            "get_rate_account_data", "get_friends", "get_friend_data",
+        ) else 5.0
         try:
-            params_eval: dict[str, Any] = {
-                "expression": expr,
-                "returnByValue": True,
-            }
+            fn_expr = "window.__sb_resolve"
+            params_fn: dict[str, Any] = {"expression": fn_expr, "returnByValue": False}
             if ctx_id is not None:
-                params_eval["contextId"] = ctx_id
-            await self.call("Runtime.evaluate", params_eval, timeout=5.0)
+                params_fn["contextId"] = ctx_id
+            fn_res = await self.call("Runtime.evaluate", params_fn, timeout=5.0)
+            object_id = ((fn_res.get("result") or {}).get("objectId"))
+            if not object_id:
+                # Fallback: tiny error-only responses can still use evaluate.
+                expr = f"window.__sb_resolve && window.__sb_resolve({json.dumps(request_id)}, {json.dumps(resp)});"
+                params_eval: dict[str, Any] = {"expression": expr, "returnByValue": True}
+                if ctx_id is not None:
+                    params_eval["contextId"] = ctx_id
+                await self.call("Runtime.evaluate", params_eval, timeout=resolve_timeout)
+            else:
+                await self.call(
+                    "Runtime.callFunctionOn",
+                    {
+                        "objectId": object_id,
+                        "functionDeclaration": "function (id, resp) { this(id, resp); }",
+                        "arguments": [{"value": request_id}, {"value": resp}],
+                        "returnByValue": True,
+                    },
+                    timeout=resolve_timeout,
+                )
+            if op in ("get_rate_account_data", "get_friends", "get_friend_data"):
+                print(f"[bridge] resolved {op} ok={ok}")
         except Exception as e:
             print(f"! resolve {op}: {e}")
 
@@ -825,8 +926,11 @@ class TargetSession:
             await self.evaluate(CHECKOUT)
             await self.evaluate(RATEACCOUNT)
             await self.evaluate(ADDFUNDS)
+            await self.evaluate(SKINS)
+            await self.evaluate(VIRAL)
         elif kind == "web":
             await self.evaluate(ADDFUNDS)
+            await self.evaluate(SKINS)
 
         self._injected = True
         print(f"✔ injected {kind} ({self.title})")
@@ -920,16 +1024,137 @@ class Host:
         except Exception as e:
             return {"ok": False, "error": "order-failed", "message": str(e)}
 
+    async def open_topup(self, args: dict) -> dict:
+        amount = (args or {}).get("amount")
+        if amount is not None and (not isinstance(amount, (int, float)) or not (amount >= 1)):
+            return {"ok": False, "error": "bad-args"}
+        main = next((s for s in self.sessions.values() if s.role == "main" and s.ws and s._injected), None)
+        if main is None:
+            return {"ok": False, "error": "failed", "message": "main shell not ready"}
+        amt_js = "undefined" if amount is None else json.dumps(float(amount))
+        expr = (
+            f"(async () => {{ const fn = window[{json.dumps(TOPUP_OPEN)}]; "
+            f"if (typeof fn !== 'function') return {{ ok: false, error: 'failed', message: 'topupOpen missing' }}; "
+            f"return await fn({amt_js}); }})()"
+        )
+        try:
+            result = await main.evaluate(expr, await_promise=True)
+            if isinstance(result, dict):
+                return result
+            return {"ok": False, "error": "failed"}
+        except Exception as e:
+            return {"ok": False, "error": "failed", "message": str(e)}
+
+    def _main_session(self) -> "TargetSession | None":
+        return next((s for s in self.sessions.values() if s.role == "main" and s.ws and s._injected), None)
+
+    def _shared_session(self) -> "TargetSession | None":
+        return next((s for s in self.sessions.values() if s.role == "shared" and s.ws and s._injected), None)
+
+    async def get_rate_account_data(self) -> Any:
+        main = self._main_session()
+        if main is None:
+            raise RuntimeError("main shell not ready")
+        # Collect into a window cache first (avoids one giant awaitPromise+transfer),
+        # then pull the object in a second round-trip.
+        collect = (
+            f"(async () => {{ const fn = window[{json.dumps(RATE_ACCOUNT_DATA)}]; "
+            f"if (typeof fn !== 'function') throw new Error('rateAccountData missing — reinject host'); "
+            f"const p = await fn(); window.__sb_linux_rate_cache = p; "
+            f"return {{ ok: true, bytes: JSON.stringify(p).length }}; }})()"
+        )
+        print("[rate] collecting…")
+        meta = await main.evaluate(collect, await_promise=True, timeout=90.0)
+        print(f"[rate] collected meta={meta!r}")
+        payload = await main.evaluate("window.__sb_linux_rate_cache", await_promise=False, timeout=30.0)
+        try:
+            await main.evaluate("try { delete window.__sb_linux_rate_cache; } catch (_) {}", timeout=5.0)
+        except Exception:
+            pass
+        if not isinstance(payload, dict):
+            raise RuntimeError("rate payload missing after collect")
+        return payload
+
+    async def get_friends(self) -> Any:
+        main = self._main_session()
+        if main is None:
+            raise RuntimeError("main shell not ready")
+        expr = (
+            f"(async () => {{ const fn = window[{json.dumps(FRIENDS_DATA)}]; "
+            f"if (typeof fn !== 'function') throw new Error('friendsData missing — reinject host'); "
+            f"return await fn({{ op: 'list' }}); }})()"
+        )
+        print("[friends] collecting…")
+        result = await main.evaluate(expr, await_promise=True, timeout=90.0)
+        print(f"[friends] done ready={isinstance(result, dict) and result.get('ready')}")
+        return result
+
+    async def get_friend_data(self, args: dict) -> Any:
+        steam_id = (args or {}).get("steamId")
+        if not isinstance(steam_id, str) or not steam_id.strip():
+            raise RuntimeError("bad-args: steamId required")
+        main = self._main_session()
+        if main is None:
+            raise RuntimeError("main shell not ready")
+        expr = (
+            f"(async () => {{ const fn = window[{json.dumps(FRIENDS_DATA)}]; "
+            f"if (typeof fn !== 'function') throw new Error('friendsData missing — reinject host'); "
+            f"return await fn({{ op: 'friend', steamId: {json.dumps(steam_id.strip())} }}); }})()"
+        )
+        return await main.evaluate(expr, await_promise=True, timeout=90.0)
+
+    async def open_friend_chat(self, args: dict) -> dict:
+        steam_id = (args or {}).get("steamId")
+        message = (args or {}).get("message")
+        if not isinstance(steam_id, str) or not steam_id.strip():
+            return {"ok": False, "error": "bad-args"}
+        sid = steam_id.strip()
+        shared = self._shared_session()
+        main = self._main_session()
+        target = shared or main
+        if target is None:
+            return {"ok": False, "error": "steam-not-ready"}
+        msg_js = json.dumps(message) if isinstance(message, str) else "null"
+        expr = f"""
+        (async () => {{
+          const steamId = {json.dumps(sid)};
+          const message = {msg_js};
+          try {{
+            if (message && navigator.clipboard && navigator.clipboard.writeText) {{
+              try {{ await navigator.clipboard.writeText(message); }} catch (_) {{}}
+            }}
+          }} catch (_) {{}}
+          try {{
+            const fn = window.SteamClient && SteamClient.WebChat && SteamClient.WebChat.ShowFriendChatDialog;
+            if (typeof fn === 'function') {{
+              fn(steamId);
+              return {{ ok: true }};
+            }}
+          }} catch (e) {{
+            return {{ ok: false, error: String(e && e.message || e) }};
+          }}
+          return {{ ok: false, error: 'ShowFriendChatDialog missing' }};
+        }})()
+        """
+        try:
+            result = await target.evaluate(expr, await_promise=True, timeout=10.0)
+            if isinstance(result, dict):
+                return result
+            return {"ok": False, "error": "failed"}
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
     async def sync_targets(self) -> None:
         targets = list_targets()
         live_ids = set()
         # Collect first, inject Shared before Main/Web so relay is up for attachPopup
         pending: list[tuple[dict, str]] = []
         for t in targets:
-            role = classify(t)
+            tid = t["id"]
+            prev = self.sessions[tid].role if tid in self.sessions else None
+            role = classify(t, prev_role=prev)
             if not role or not t.get("webSocketDebuggerUrl"):
                 continue
-            tid = t["id"]
             live_ids.add(tid)
             if tid in self.sessions:
                 sess = self.sessions[tid]

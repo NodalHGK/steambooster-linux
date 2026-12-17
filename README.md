@@ -180,13 +180,13 @@ rm -f ~/.local/share/icons/hicolor/*/apps/steambooster.png
 | Контекст Steam | Что инжектится |
 |----------------|----------------|
 | `SharedJSContext` | framework, `contextKind=shared` (relay) |
-| `Steam` / SP Desktop | framework + checkout + rateaccount (+ addfunds main) |
-| store / community / help | framework + addfunds |
+| `Steam` / SP Desktop | framework + checkout + rateaccount + addfunds + skins + viral |
+| store / community / help | framework + addfunds + skins |
 | `steambalance.cc` | мост `window.SteamBooster` (каталог) |
 
 Bridge: `Runtime.addBinding('__sb_native')` → Python → `window.__sb_resolve`.
 
-Версии бандлов в этом релизе: framework `1.0.4`, checkout `1.0.9`, addfunds `1.0.10`, rateaccount `1.0.6`.
+Версии бандлов в этом релизе: framework `1.0.7`, checkout `1.0.14`, addfunds `1.0.12`, rateaccount `1.0.8`, skins `0.1.11`, viral `1.0.0` (host `1.0.7-linux-host.15`).
 
 Лаунчер `steambooster` поднимает `host.py` (CDP) и `tray.py` (AppIndicator). Трей использует системный `python3` + GI; хост — venv с `requests`/`websockets`.
 
