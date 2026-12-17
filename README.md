@@ -13,7 +13,9 @@
 
 - После `./install.sh` — ярлык **SteamBooster** в меню приложений и на рабочем столе  
 - Иконка в **системном трее**, ПКМ: **Перезапустить** / **Выйти**  
-- Терминал нужен только для установки и отладки (`steambooster`, `host.log`)
+- Терминал нужен только для установки и отладки (`steambooster`, `host.log`)  
+- Бандлы upstream: framework `1.0.7`, checkout/addfunds/rateaccount обновлены; добавлены **skins** и **Новогодний ивент** (`booster-viral`)  
+- Front-мост умеет `getRateAccountData` / `getFriends` / `openFriendChat` / `openTopup` (нужно для страницы ивента)
 
 ---
 
@@ -22,10 +24,34 @@
 - Кнопка **Пополнить** и popup checkout в шапке Steam  
 - Page-mods Store (addfunds / каталог-кнопка в nav)  
 - **Каталог игр** на `steambalance.cc` через мост `window.SteamBooster`  
-- Native bridge: `net_fetch`, configs, bus, store country, purchaseKey  
+- **Новогодний ивент** — кнопка в супернаве и страница `steambalance.cc/booster/viral`  
+- Оценка аккаунта и список друзей для ивента (через native bridge)  
+- Skins: page-mods торговой площадки Steam Community  
+- Native bridge: `net_fetch`, configs, bus, store country, purchaseKey, rate/friends/topup  
 - Запуск **с иконки** + **иконка в трее** (Перезапустить / Выйти)
 
 Может отличаться от Windows: часть native-only фич, автообновление манифеста, точное поведение shell.
+
+---
+
+## Новогодний ивент
+
+Промо SteamBalance на странице [steambalance.cc/booster/viral](https://steambalance.cc/booster/viral).
+
+В клиенте Steam плагин `booster-viral` ставит в супернав кнопку **«Новогодний ивент»** (после вкладки профиля, со снежной анимацией). Клик открывает страницу ивента внутри Steam.
+
+На странице ивента фронт ждёт полный `window.SteamBooster` (не только `isSteamBooster`):
+
+| Метод | Зачем |
+|-------|--------|
+| `getRateAccountData` | «Оценить аккаунт» — снимок библиотеки/инвентаря/кошелька |
+| `getFriends` | Список друзей для инвайтов и билетов |
+| `openFriendChat` | Открыть чат с другом (текст инвайта копируется в буфер) |
+| `openTopup` | Пополнение с страницы ивента без ухода в браузер |
+
+Кнопка **«Оценить»** в супернаве (`booster-rateaccount`) ведёт на тот же ивент (`/c/3f4d` → `/booster/viral`): оценка аккаунта стала частью события, а не отдельной страницей.
+
+Без этих методов SPA пишет вроде «Оценить аккаунт можно только в SteamBooster» или ивент ведёт себя неполно. Linux-хост ≥ `1.0.7-linux-host.15` их отдаёт.
 
 ---
 
@@ -201,6 +227,7 @@ Bridge: `Runtime.addBinding('__sb_native')` → Python → `window.__sb_resolve`
 | Нет CDP на `:8080` | Закрой Steam, снова открой SteamBooster; проверь маркеры `.cef-enable-remote-debugging` |
 | Нет кнопок | Смотри `host.log` на `injected main`; не подключай лишний DevTools к тем же target’ам |
 | Каталог: `tickets_count` | Нужен хост ≥ `1.0.4-linux-host.8` с front-мостом; переустанови и перезапусти |
+| Ивент: «только в SteamBooster» | Нужен хост ≥ `1.0.7-linux-host.15` с `getRateAccountData`; перезапусти `steambooster`, заново открой вкладку ивента |
 | `bus.publish` warnings | Часто безвредны при старте до подписки плагинов |
 | Flatpak | См. раздел выше; предпочти нативный Steam |
 
