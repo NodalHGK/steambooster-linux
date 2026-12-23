@@ -54,7 +54,7 @@ ALLOWED_NET_HOSTS = {
     "www.jivo.chat",
 }
 
-INJECTOR_VERSION = "1.0.9-linux-host.17"
+INJECTOR_VERSION = "1.0.9-linux-host.18"
 RELAY_SECRET = "linux-relay-sb"
 KEYS_PURCHASE = "__sb_linux_keys_purchase"
 TOPUP_OPEN = "__sb_linux_topup_open"
@@ -451,44 +451,49 @@ def front_bridge_js() -> str:
 """
 
 
-# Steam's store top-nav row has a fixed width with overflow:hidden; the brand
-# «Каталог игр» pill pushes the last tab («Особые разделы») under the search box.
-# Collapse the pill to its icon while the row overflows, restore when it fits.
+# Steam's store top-nav row has a fixed width with overflow:hidden, so the wide
+# «Каталог игр» pill pushed the last tab («Особые разделы») under the search box.
+# The pill is now icon-only; on hover the label slides out smoothly OVER the
+# neighbouring tab (negative margin keeps the row layout unchanged).
 STORENAV_FIT_JS = r"""
 (() => {
   if (window.__sb_linux_storenav_fit) return;
-  if (!document.getElementById('__sb_linux_storenav_fit_css')) {
+  const CSS_ID = '__sb_linux_storenav_fit_css';
+  if (!document.getElementById(CSS_ID)) {
     const st = document.createElement('style');
-    st.id = '__sb_linux_storenav_fit_css';
-    st.textContent = '[data-booster-storenav-btn][data-sb-compact] .booster-storenav-label{display:none !important}'
-      + '[data-booster-storenav-btn][data-sb-compact]{gap:0 !important}';
+    st.id = CSS_ID;
+    st.textContent = `
+[data-booster-storenav-btn]{
+  position:relative; z-index:1; flex:none !important; overflow:hidden; gap:0 !important;
+  transition:margin-right .28s cubic-bezier(.4,0,.2,1), background-color .12s ease, box-shadow .28s ease !important;
+}
+[data-booster-storenav-btn] .booster-storenav-icon{ order:-1; flex:none; }
+[data-booster-storenav-btn] .booster-storenav-label{
+  display:inline-block; max-width:0; margin-left:0; opacity:0; overflow:hidden;
+  transition:max-width .28s cubic-bezier(.4,0,.2,1), margin-left .28s cubic-bezier(.4,0,.2,1), opacity .2s ease;
+}
+[data-booster-storenav-btn]:hover{
+  z-index:50; margin-right:calc(-1 * var(--sb-lw, 120px)) !important;
+  box-shadow:0 2px 10px rgba(0,0,0,.35);
+}
+[data-booster-storenav-btn]:hover .booster-storenav-label{
+  max-width:var(--sb-lw, 120px); margin-left:8px; opacity:1;
+}`;
     (document.head || document.documentElement).appendChild(st);
   }
-  let fullW = 0;
-  const fit = () => {
-    const btn = document.querySelector('[data-booster-storenav-btn]');
-    const row = btn && btn.parentElement;
-    if (!row) return;
-    const compact = btn.hasAttribute('data-sb-compact');
-    if (!compact) {
-      if (row.scrollWidth > row.clientWidth + 1) {
-        fullW = btn.offsetWidth;
-        const label = btn.querySelector('.booster-storenav-label');
-        if (label && !btn.title) btn.title = label.textContent || '';
-        btn.setAttribute('data-sb-compact', '');
-      }
-    } else if (fullW && row.scrollWidth - btn.offsetWidth + fullW <= row.clientWidth) {
-      btn.removeAttribute('data-sb-compact');
-    }
+  // Natural label width (scrollWidth ignores max-width:0) drives both the
+  // expand width and the compensating negative margin.
+  const measure = (e) => {
+    const b = e.target && e.target.closest && e.target.closest('[data-booster-storenav-btn]');
+    if (!b) return;
+    const l = b.querySelector('.booster-storenav-label');
+    if (l && l.scrollWidth) b.style.setProperty('--sb-lw', l.scrollWidth + 'px');
   };
-  const id = setInterval(fit, 700);
-  window.addEventListener('resize', fit);
-  fit();
+  document.addEventListener('mouseover', measure, true);
   window.__sb_linux_storenav_fit = {
     stop() {
-      clearInterval(id);
-      window.removeEventListener('resize', fit);
-      document.getElementById('__sb_linux_storenav_fit_css')?.remove();
+      document.removeEventListener('mouseover', measure, true);
+      document.getElementById(CSS_ID)?.remove();
     },
   };
 })();
