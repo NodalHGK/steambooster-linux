@@ -54,7 +54,7 @@ ALLOWED_NET_HOSTS = {
     "www.jivo.chat",
 }
 
-INJECTOR_VERSION = "1.0.9-linux-host.18"
+INJECTOR_VERSION = "1.0.9-linux-host.19"
 RELAY_SECRET = "linux-relay-sb"
 KEYS_PURCHASE = "__sb_linux_keys_purchase"
 TOPUP_OPEN = "__sb_linux_topup_open"
@@ -336,6 +336,22 @@ def load_identity_from_disk() -> None:
             _IDENTITY["steamId"] = str(cur["steamId"])
     except Exception:
         pass
+
+
+WEB_HOSTS = ("store.steampowered.com", "steamcommunity.com", "help.steampowered.com")
+
+
+def is_front_host(host: str) -> bool:
+    return any(host == h or host.endswith("." + h) for h in ("steambalance.cc", "steambalance.gg"))
+
+
+def front_bridge_ondoc_js() -> str:
+    """front_bridge_js for addScriptToEvaluateOnNewDocument: steambalance.cc documents only."""
+    return (
+        "if (/(^|\\.)steambalance\\.(cc|gg)$/i.test(location.hostname)) {\n"
+        + front_bridge_js()
+        + "\n}"
+    )
 
 
 def front_bridge_js() -> str:
@@ -688,8 +704,11 @@ class TargetSession:
         # front (steambalance.cc) — injecting it into store/community made the SPA
         # call getRateAccountData from a web session and race the main CDP pipe.
         ondoc = "window.__sb_linux_host=true;"
-        if self.role == "front":
-            ondoc += "\n" + front_bridge_js()
+        if self.role in ("front", "web"):
+            # A store tab can navigate to steambalance.cc (store-nav «Каталог игр»);
+            # the SPA checks window.SteamBooster on first paint, before sync_targets
+            # reclassifies the tab, so the hostname-gated bridge must already be here.
+            ondoc += "\n" + front_bridge_ondoc_js()
         await self.call(
             "Page.addScriptToEvaluateOnNewDocument",
             {"source": ondoc},
@@ -736,6 +755,16 @@ class TargetSession:
 
     def _schedule_reinject_after_nav(self, url: str) -> None:
         """Store/search SPA full navigations clear JS; same CDP target keeps _injected=True."""
+        if self.role in ("web", "front") and url:
+            host = (urlparse(url).hostname or "").lower()
+            new_role = self.role
+            if is_front_host(host):
+                new_role = "front"
+            elif host in WEB_HOSTS:
+                new_role = "web"
+            if new_role != self.role:
+                print(f"↻ nav role {self.role}→{new_role}")
+                self.role = new_role
         self._injected = False
         self._last_nav_at = time.time()
         if self._nav_reinject_task and not self._nav_reinject_task.done():

@@ -243,7 +243,7 @@ rm -f ~/.local/share/icons/hicolor/*/apps/steambooster.png
 
 Bridge: `Runtime.addBinding('__sb_native')` → Python → `window.__sb_resolve`.
 
-Версии бандлов в этом релизе: framework `1.0.9`, checkout `1.0.16`, addfunds `1.0.12`, rateaccount `1.0.8`, skins `0.1.13`, viral `1.0.0` (host `1.0.9-linux-host.18`).
+Версии бандлов в этом релизе: framework `1.0.9`, checkout `1.0.16`, addfunds `1.0.12`, rateaccount `1.0.8`, skins `0.1.13`, viral `1.0.0` (host `1.0.9-linux-host.19`).
 
 Лаунчер `steambooster` поднимает `host.py` (CDP) и `tray.py` (AppIndicator). Трей использует системный `python3` + GI; хост — venv с `requests`/`websockets`.
 
