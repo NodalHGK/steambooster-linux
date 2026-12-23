@@ -21,7 +21,7 @@ import time
 import uuid
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 import requests
 import websockets
@@ -36,11 +36,11 @@ STEAM_LINK = Path.home() / ".steam" / "steam"
 CDP_HTTP = "http://127.0.0.1:8080"
 CDP_JSON = f"{CDP_HTTP}/json"
 
-FRAMEWORK = (BASE / "booster-framework-1.0.7.js").read_text("utf-8")
-CHECKOUT = (BASE / "booster-checkout-1.0.14.js").read_text("utf-8")
+FRAMEWORK = (BASE / "booster-framework-1.0.9.js").read_text("utf-8")
+CHECKOUT = (BASE / "booster-checkout-1.0.16.js").read_text("utf-8")
 ADDFUNDS = (BASE / "booster-addfunds-1.0.12.js").read_text("utf-8")
 RATEACCOUNT = (BASE / "booster-rateaccount-1.0.8.js").read_text("utf-8")
-SKINS = (BASE / "booster-skins-0.1.11.js").read_text("utf-8")
+SKINS = (BASE / "booster-skins-0.1.13.js").read_text("utf-8")
 VIRAL = (BASE / "booster-viral-1.0.0.js").read_text("utf-8")
 
 HTTP = requests.Session()
@@ -53,12 +53,28 @@ ALLOWED_NET_HOSTS = {
     "www.jivo.chat",
 }
 
-INJECTOR_VERSION = "1.0.7-linux-host.15"
+INJECTOR_VERSION = "1.0.9-linux-host.16"
 RELAY_SECRET = "linux-relay-sb"
 KEYS_PURCHASE = "__sb_linux_keys_purchase"
 TOPUP_OPEN = "__sb_linux_topup_open"
 RATE_ACCOUNT_DATA = "__sb_linux_rate_account_data"
 FRIENDS_DATA = "__sb_linux_friends_data"
+TRADE_AUTO_ACCEPT = "__sb_linux_trade_auto_accept"
+
+# Native trade ops (Capability.Trades): booster-checkout on the main shell only.
+# Steam cookies / JWT never leave this process and only go to these two hosts.
+TRADE_OPS = ("trades_accept", "trades_find", "trades_notify")
+STEAM_COMMUNITY = "https://steamcommunity.com"
+STEAM_API = "https://api.steampowered.com"
+STEAMID64_BASE = 76561197960265728
+TRADE_HTTP_TIMEOUT = 8.0
+TRADE_AUTO_ACCEPT_FILE = "booster-checkout__trade_auto_accept.json"
+TRADE_NOTIFY_TEXT = {
+    "accepted": "Трейд принят автоматически: {item}",
+    "needs_confirmation": "Трейд принят: {item}. Подтвердите его в Steam",
+    "not_accepted": "Трейд не принят автоматически: {item}. Проверьте его в Steam",
+}
+TRADE_NOTIFY_MIN_INTERVAL = 2.0
 
 # Best-effort Steam identity for steambalance.cc (catalogue) bridge
 _IDENTITY: dict[str, Any] = {"steamId": None, "country": None, "accountName": None}
@@ -188,11 +204,11 @@ def classify(t: dict, prev_role: str | None = None) -> str | None:
 def plugins_for(kind: str) -> list[dict]:
     checkout = {
         "id": "booster-checkout",
-        "version": "1.0.14",
+        "version": "1.0.16",
         "apiVersion": 1,
         "contextKinds": ["main"],
         "required": True,
-        "grantedCapabilities": ["ui", "steam", "configs", "bus", "keys", "net"],
+        "grantedCapabilities": ["ui", "steam", "configs", "bus", "keys", "net", "trades"],
         "allowedHosts": ["steambalance.cc", "www.steambalance.cc", "jivo.chat"],
         "subscribeTopics": [
             "booster-addfunds.topup-requested",
@@ -201,6 +217,7 @@ def plugins_for(kind: str) -> list[dict]:
             "booster-addfunds.keys.purchase",
             "booster-addfunds.keys.config.request",
             "booster-skins.order.created",
+            "booster-skins.our-trades.request",
         ],
     }
     rate = {
@@ -231,13 +248,14 @@ def plugins_for(kind: str) -> list[dict]:
     }
     skins = {
         "id": "booster-skins",
-        "version": "0.1.11",
+        "version": "0.1.13",
         "apiVersion": 1,
         "contextKinds": ["web", "main"],
         "urlPatterns": [r"^https://steamcommunity\.com(/.*)?$"],
         "required": True,
         "grantedCapabilities": ["ui", "steam", "configs", "pages", "net", "bus"],
         "allowedHosts": ["steambalance.cc", "www.steambalance.cc"],
+        "subscribeTopics": ["booster-checkout.our-trades.result"],
     }
     viral = {
         "id": "booster-viral",
@@ -272,6 +290,7 @@ def manifest_js(kind: str) -> str:
         sec["topupOpen"] = TOPUP_OPEN
         sec["rateAccountData"] = RATE_ACCOUNT_DATA
         sec["friendsData"] = FRIENDS_DATA
+        sec["tradeAutoAccept"] = TRADE_AUTO_ACCEPT
     manifest = {
         "injectorVersion": INJECTOR_VERSION,
         "contextKind": ctx,
@@ -323,8 +342,8 @@ def front_bridge_js() -> str:
     sid = json.dumps(setup_id())
     return f"""
 (() => {{
-  if (window.__sb_linux_front_v10) return;
-  window.__sb_linux_front_v10 = true;
+  if (window.__sb_linux_front_v11) return;
+  window.__sb_linux_front_v11 = true;
   window.__SB_BOOSTER_UUID__ = {sid};
   const pending = new Map();
   let rid = 1;
@@ -418,9 +437,37 @@ def front_bridge_js() -> str:
         return {{ ok: false, error: String(e && e.message || e) }};
       }}
     }},
+    getTradeAutoAccept: async () => {{
+      const r = await call('get_trade_auto_accept', {{}});
+      return !!(r && r.enabled === true);
+    }},
+    setTradeAutoAccept: async (enabled) => {{
+      if (typeof enabled !== 'boolean') throw new Error('bad-args');
+      await call('set_trade_auto_accept', {{ enabled }});
+    }},
   }};
 }})();
 """
+
+
+class _TradeFail(Exception):
+    """Trade op failure with a contract reason (http_<code>, bad_response)."""
+
+
+def read_trade_auto_accept() -> bool:
+    try:
+        raw = json.loads((CONFIG_DIR / TRADE_AUTO_ACCEPT_FILE).read_text("utf-8"))
+    except Exception:
+        return False
+    return isinstance(raw, dict) and raw.get("enabled") is True
+
+
+def write_trade_auto_accept(enabled: bool) -> None:
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime())
+    (CONFIG_DIR / TRADE_AUTO_ACCEPT_FILE).write_text(
+        json.dumps({"enabled": enabled, "changed_at": stamp}), "utf-8"
+    )
 
 
 def handle_bridge(op: str, args: dict, plugin_id: str | None) -> Any:
@@ -735,6 +782,14 @@ class TargetSession:
                 result = await _HOST.get_friend_data(args or {})
             elif op == "open_friend_chat" and _HOST is not None:
                 result = await _HOST.open_friend_chat(args or {})
+            elif op in TRADE_OPS and _HOST is not None:
+                if self.role != "main" or plugin_id != "booster-checkout":
+                    raise RuntimeError(f"{op}: forbidden")
+                result = await _HOST.trades_op(op, args or {})
+            elif op in ("get_trade_auto_accept", "set_trade_auto_accept") and _HOST is not None:
+                if self.role not in ("front", "main"):
+                    raise RuntimeError(f"{op}: forbidden")
+                result = await _HOST.trade_auto_accept(op, args or {})
             elif op == "get_steam_identity" and _HOST is not None:
                 await _HOST.refresh_identity()
                 result = handle_bridge(op, args, plugin_id)
@@ -943,6 +998,8 @@ _HOST: "Host | None" = None
 class Host:
     def __init__(self) -> None:
         self.sessions: dict[str, TargetSession] = {}
+        self._trade_lock = asyncio.Lock()
+        self._last_trade_notify = 0.0
         load_identity_from_disk()
 
     async def bus_fanout(self, topic: Any, data: Any, exclude_id: str | None = None) -> None:
@@ -1143,6 +1200,285 @@ class Host:
             return {"ok": False, "error": "failed"}
         except Exception as e:
             return {"ok": False, "error": str(e)}
+
+    # ---- trades (auto-accept of SteamBalance skin offers) -------------------
+
+    async def _steam_web_session(self) -> tuple[str, str, str] | None:
+        """(access_token, sessionid, raw steamLoginSecure) of steamcommunity.com, or None."""
+        cookies: list[dict] = []
+        main = self._main_session()
+        if main is not None:
+            try:
+                res = await main.call(
+                    "Network.getCookies", {"urls": [STEAM_COMMUNITY + "/"]}, timeout=5.0
+                )
+                cookies = res.get("cookies") or []
+            except Exception:
+                cookies = []
+        if not cookies:
+            try:
+                info = await asyncio.to_thread(
+                    lambda: HTTP.get(f"{CDP_HTTP}/json/version", timeout=2).json()
+                )
+                async with ws_connect(
+                    info["webSocketDebuggerUrl"], max_size=40_000_000, open_timeout=5
+                ) as ws:
+                    await ws.send(json.dumps({"id": 1, "method": "Storage.getCookies"}))
+                    async with asyncio.timeout(5.0):
+                        while True:
+                            msg = json.loads(await ws.recv())
+                            if msg.get("id") == 1:
+                                cookies = (msg.get("result") or {}).get("cookies") or []
+                                break
+            except Exception:
+                cookies = []
+        jar: dict[str, str] = {}
+        for c in cookies:
+            if (c.get("domain") or "").lstrip(".") != "steamcommunity.com":
+                continue
+            if c.get("name") in ("steamLoginSecure", "sessionid"):
+                jar[c["name"]] = c.get("value") or ""
+        raw_login = jar.get("steamLoginSecure") or ""
+        login = unquote(raw_login)
+        sessionid = jar.get("sessionid") or ""
+        token = login.split("||", 1)[1] if "||" in login else ""
+        if not token or not sessionid:
+            return None
+        return token, sessionid, raw_login
+
+    @staticmethod
+    def _offer_items(offer: dict, descriptions: list) -> list[dict]:
+        names = {
+            (str(d.get("classid")), str(d.get("instanceid") or "0")): d.get("market_hash_name")
+            for d in descriptions or []
+            if isinstance(d, dict)
+        }
+        out = []
+        for it in offer.get("items_to_receive") or []:
+            key = (str(it.get("classid")), str(it.get("instanceid") or "0"))
+            out.append({
+                "appid": int(it.get("appid") or 0),
+                "assetid": str(it.get("assetid") or ""),
+                "market_hash_name": names.get(key),
+            })
+        return out
+
+    def _evaluate_offer(self, offer: dict, descriptions: list, expected: dict, strict: bool) -> str | None:
+        """None if the offer may be accepted, else the skipped reason."""
+        state = offer.get("trade_offer_state")
+        if state == 3:
+            return "already_accepted"
+        if state != 2:
+            return "not_active"
+        if offer.get("is_our_offer"):
+            return "our_offer"
+        if offer.get("items_to_give"):
+            return "gives_items"
+        items = self._offer_items(offer, descriptions)
+        if len(items) != 1:
+            return "item_count"
+        it = items[0]
+        if it["appid"] != expected["appid"]:
+            return "item_mismatch"
+        name_ok = it["market_hash_name"] == expected["market_hash_name"]
+        asset_ok = bool(expected["assetid"]) and it["assetid"] == expected["assetid"]
+        if (name_ok and asset_ok) if strict else (name_ok or asset_ok):
+            return None
+        if not strict:
+            print(
+                f"[trades] item_mismatch offer={offer.get('tradeofferid')} "
+                f"name={it['market_hash_name']!r}/{expected['market_hash_name']!r} "
+                f"asset={it['assetid']}/{expected['assetid']}"
+            )
+        return "item_mismatch"
+
+    @staticmethod
+    def _parse_expected(raw: Any, need_assetid: bool) -> dict | None:
+        if not isinstance(raw, dict):
+            return None
+        appid = raw.get("appid")
+        name = raw.get("market_hash_name")
+        assetid = raw.get("assetid")
+        if not isinstance(appid, int) or isinstance(appid, bool) or appid <= 0:
+            return None
+        if not isinstance(name, str) or not name:
+            return None
+        if assetid is None and not need_assetid:
+            assetid = ""
+        if not isinstance(assetid, str) or (assetid and not assetid.isdigit()) or (need_assetid and not assetid):
+            return None
+        return {"appid": appid, "market_hash_name": name, "assetid": assetid}
+
+    def _steam_get(self, path: str, params: dict) -> Any:
+        r = HTTP.get(f"{STEAM_API}{path}", params=params, timeout=TRADE_HTTP_TIMEOUT)
+        if r.status_code != 200:
+            raise _TradeFail(f"http_{r.status_code}")
+        try:
+            return r.json()
+        except ValueError:
+            raise _TradeFail("bad_response")
+
+    async def trades_op(self, op: str, args: dict) -> Any:
+        if op == "trades_notify":
+            return self._trades_notify(args)
+        if self._trade_lock.locked():
+            return {"status": "failed", "reason": "busy"}
+        async with self._trade_lock:
+            try:
+                if op == "trades_accept":
+                    return await self._trades_accept(args)
+                return await self._trades_find(args)
+            except _TradeFail as e:
+                return {"status": "failed", "reason": str(e)}
+            except requests.RequestException:
+                return {"status": "failed", "reason": "network"}
+
+    async def _trades_find(self, args: dict) -> dict:
+        expected = self._parse_expected(args.get("expected"), need_assetid=True)
+        if expected is None:
+            raise RuntimeError("trades_find: bad-args")
+        sess = await self._steam_web_session()
+        if sess is None:
+            return {"status": "failed", "reason": "no_session"}
+        token = sess[0]
+        data = await asyncio.to_thread(self._steam_get, "/IEconService/GetTradeOffers/v1/", {
+            "access_token": token,
+            "get_received_offers": 1,
+            "active_only": 1,
+            "get_descriptions": 1,
+        })
+        resp = data.get("response") if isinstance(data, dict) else None
+        if not isinstance(resp, dict):
+            return {"status": "failed", "reason": "bad_response"}
+        descriptions = resp.get("descriptions") or []
+        found = [
+            str(o.get("tradeofferid"))
+            for o in resp.get("trade_offers_received") or []
+            if isinstance(o, dict) and self._evaluate_offer(o, descriptions, expected, strict=True) is None
+        ]
+        if not found:
+            return {"status": "none"}
+        if len(found) > 1:
+            return {"status": "ambiguous"}
+        print(f"[trades] find → {found[0]}")
+        return {"status": "found", "tradeofferid": found[0]}
+
+    async def _trades_accept(self, args: dict) -> dict:
+        offer_id = args.get("tradeofferid")
+        expected = self._parse_expected(args.get("expected"), need_assetid=False)
+        if not isinstance(offer_id, str) or not offer_id.isdigit() or len(offer_id) > 20 or expected is None:
+            raise RuntimeError("trades_accept: bad-args")
+        sess = await self._steam_web_session()
+        if sess is None:
+            return {"status": "failed", "reason": "no_session"}
+        token, sessionid, raw_login = sess
+        data = await asyncio.to_thread(self._steam_get, "/IEconService/GetTradeOffer/v1/", {
+            "access_token": token,
+            "tradeofferid": offer_id,
+            "get_descriptions": 1,
+        })
+        resp = data.get("response") if isinstance(data, dict) else None
+        if not isinstance(resp, dict):
+            return {"status": "failed", "reason": "bad_response"}
+        offer = resp.get("offer")
+        if not isinstance(offer, dict):
+            return {"status": "skipped", "reason": "not_found"}
+        reason = self._evaluate_offer(offer, resp.get("descriptions") or [], expected, strict=False)
+        if reason is not None:
+            print(f"[trades] accept {offer_id} → skipped:{reason}")
+            return {"status": "skipped", "reason": reason}
+        partner = str(STEAMID64_BASE + int(offer.get("accountid_other") or 0))
+
+        def _post() -> requests.Response:
+            return HTTP.post(
+                f"{STEAM_COMMUNITY}/tradeoffer/{offer_id}/accept",
+                data={
+                    "sessionid": sessionid,
+                    "serverid": "1",
+                    "tradeofferid": offer_id,
+                    "partner": partner,
+                    "captcha": "",
+                },
+                headers={
+                    "Referer": f"{STEAM_COMMUNITY}/tradeoffer/{offer_id}/",
+                    "Origin": STEAM_COMMUNITY,
+                    "Cookie": f"steamLoginSecure={raw_login}; sessionid={sessionid}",
+                },
+                timeout=TRADE_HTTP_TIMEOUT,
+                allow_redirects=False,
+            )
+
+        r = await asyncio.to_thread(_post)
+        try:
+            body = r.json()
+        except ValueError:
+            body = None
+        if r.status_code != 200:
+            if isinstance(body, dict) and body.get("strError"):
+                print(f"[trades] accept {offer_id} → steam_error http={r.status_code}")
+                return {"status": "failed", "reason": "steam_error"}
+            print(f"[trades] accept {offer_id} → http_{r.status_code}")
+            return {"status": "failed", "reason": f"http_{r.status_code}"}
+        if not isinstance(body, dict):
+            return {"status": "failed", "reason": "bad_response"}
+        if body.get("strError"):
+            return {"status": "failed", "reason": "steam_error"}
+        needs = bool(body.get("needs_mobile_confirmation") or body.get("needs_email_confirmation"))
+        print(f"[trades] accept {offer_id} → accepted needs_confirmation={needs}")
+        out: dict[str, Any] = {"status": "accepted"}
+        if needs:
+            out["needs_confirmation"] = True
+        return out
+
+    def _trades_notify(self, args: dict) -> None:
+        kind = args.get("kind")
+        item = args.get("item")
+        if kind not in TRADE_NOTIFY_TEXT or not isinstance(item, str):
+            raise RuntimeError("trades_notify: bad-args")
+        item = " ".join("".join(ch for ch in item if ch.isprintable()).split())[:80]
+        if not item:
+            raise RuntimeError("trades_notify: bad-args")
+        now = time.monotonic()
+        if now - self._last_trade_notify < TRADE_NOTIFY_MIN_INTERVAL:
+            raise RuntimeError("trades_notify: rate_limited")
+        self._last_trade_notify = now
+        text = TRADE_NOTIFY_TEXT[kind].format(item=item)
+        icon = next(
+            (i for i in (BASE / "icons" / "steambooster.png", BASE / "packaging" / "icons" / "steambooster.png") if i.exists()),
+            None,
+        )
+        cmd = ["notify-send", "-a", "SteamBooster"]
+        if icon is not None:
+            cmd += ["-i", str(icon)]
+        try:
+            subprocess.Popen(cmd + ["SteamBooster", text], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError as e:
+            print(f"! trades_notify: {e}")
+        print(f"[trades] notify {kind}")
+        return None
+
+    async def trade_auto_accept(self, op: str, args: dict) -> dict:
+        if op == "get_trade_auto_accept":
+            req: dict[str, Any] = {"op": "get"}
+        else:
+            enabled = args.get("enabled")
+            if not isinstance(enabled, bool):
+                raise RuntimeError("bad-args")
+            req = {"op": "set", "enabled": enabled}
+        main = self._main_session()
+        if main is not None:
+            expr = (
+                f"(async () => {{ const fn = window[{json.dumps(TRADE_AUTO_ACCEPT)}]; "
+                f"if (typeof fn !== 'function') return null; "
+                f"return await fn({json.dumps(req)}); }})()"
+            )
+            res = await main.evaluate(expr, await_promise=True, timeout=15.0)
+            if isinstance(res, dict) and isinstance(res.get("enabled"), bool):
+                return {"enabled": res["enabled"]}
+        # Main shell not up yet: same stored setting booster-checkout reads every tick.
+        if req["op"] == "set":
+            write_trade_auto_accept(req["enabled"])
+        return {"enabled": read_trade_auto_accept()}
 
     async def sync_targets(self) -> None:
         targets = list_targets()

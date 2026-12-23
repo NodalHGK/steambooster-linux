@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""SteamBooster Linux tray: Перезапустить / Выйти."""
+"""SteamBooster Linux tray: Автопринятие трейда / Перезапустить / Выйти."""
 from __future__ import annotations
 
+import json
 import os
 import signal
 import subprocess
@@ -15,6 +16,7 @@ VENV_PY = ROOT / ".venv" / "bin" / "python"
 HOST_PID = ROOT / "host.pid"
 TRAY_PID = ROOT / "tray.pid"
 HOST_LOG = ROOT / "host.log"
+TRADE_AUTO_ACCEPT = ROOT / "data" / "configs" / "booster-checkout__trade_auto_accept.json"
 ICON_CANDIDATES = [
     ROOT / "icons" / "steambooster.png",
     ROOT / "packaging" / "icons" / "steambooster.png",
@@ -157,6 +159,20 @@ def quit_app(_widget=None) -> None:
     Gtk.main_quit()
 
 
+def read_trade_auto_accept() -> bool:
+    try:
+        raw = json.loads(TRADE_AUTO_ACCEPT.read_text("utf-8"))
+    except Exception:
+        return False
+    return isinstance(raw, dict) and raw.get("enabled") is True
+
+
+def write_trade_auto_accept(enabled: bool) -> None:
+    TRADE_AUTO_ACCEPT.parent.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime())
+    TRADE_AUTO_ACCEPT.write_text(json.dumps({"enabled": enabled, "changed_at": stamp}), "utf-8")
+
+
 def already_running_tray() -> bool:
     old = read_pid(TRAY_PID)
     if alive(old) and old != os.getpid():
@@ -180,7 +196,29 @@ def main() -> int:
     write_pid(TRAY_PID, os.getpid())
     start_host()
 
+    from gi.repository import GLib
+
     menu = Gtk.Menu()
+    # Same booster-checkout setting as the Steam popup and the checkout window;
+    # the plugin re-reads it on every poller tick.
+    item_trade = Gtk.CheckMenuItem(label="Автопринятие трейда")
+    item_trade.set_active(read_trade_auto_accept())
+    trade_handler = item_trade.connect(
+        "toggled", lambda w: write_trade_auto_accept(w.get_active())
+    )
+    menu.append(item_trade)
+
+    def _sync_trade() -> bool:
+        cur = read_trade_auto_accept()
+        if item_trade.get_active() != cur:
+            item_trade.handler_block(trade_handler)
+            item_trade.set_active(cur)
+            item_trade.handler_unblock(trade_handler)
+        return True
+
+    GLib.timeout_add_seconds(3, _sync_trade)
+    menu.append(Gtk.SeparatorMenuItem())
+
     item_restart = Gtk.MenuItem(label="Перезапустить")
     item_restart.connect("activate", restart_host)
     menu.append(item_restart)

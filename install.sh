@@ -24,12 +24,11 @@ mkdir -p "$ROOT" "$BIN_DIR" "$ROOT/data/configs" "$ROOT/icons" "$APPS_DIR"
 FILES=(
   host.py
   tray.py
-  booster-framework-1.0.4.js
-  booster-checkout-1.0.9.js
-  booster-addfunds-1.0.10.js
-  booster-rateaccount-1.0.6.js
   requirements.txt
 )
+for f in "$REPO_DIR"/booster-*.js; do
+  FILES+=("$(basename "$f")")
+done
 
 for f in "${FILES[@]}"; do
   if [ ! -f "$REPO_DIR/$f" ]; then
