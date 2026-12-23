@@ -54,7 +54,7 @@ ALLOWED_NET_HOSTS = {
     "www.jivo.chat",
 }
 
-INJECTOR_VERSION = "1.0.9-linux-host.19"
+INJECTOR_VERSION = "1.0.9-linux-host.20"
 RELAY_SECRET = "linux-relay-sb"
 KEYS_PURCHASE = "__sb_linux_keys_purchase"
 TOPUP_OPEN = "__sb_linux_topup_open"
@@ -1705,14 +1705,13 @@ class Host:
           try { window.__sb_internal && window.__sb_internal.teardown && window.__sb_internal.teardown(); } catch (_) {}
           try { window.__sb_relay_teardown && window.__sb_relay_teardown(); } catch (_) {}
           try { window.__sb_linux_storenav_fit && window.__sb_linux_storenav_fit.stop(); } catch (_) {}
-          for (const el of document.querySelectorAll('[data-booster-btn],[data-booster-storenav-btn],[data-sb],style[id^="__sb_"]')) {
+          const sel = '[data-booster-btn],[data-booster-storenav-btn],[data-sb],[id^="__sb_"],[id^="booster-"],'
+            + '.booster-tooltip,style[id^="__sb_"],style[id^="sb-mi-style-"],style[id^="booster-"]';
+          for (const el of document.querySelectorAll(sel)) {
             try { el.remove(); } catch (_) {}
           }
-          for (const key of Object.keys(window)) {
-            if (key.startsWith('__sb_linux_')) try { delete window[key]; } catch (_) {}
-          }
-          for (const key of ['SteamBooster', 'sb', '__sb_internal', '__SB_PLUGINS_MANIFEST__']) {
-            try { delete window[key]; } catch (_) {}
+          for (const key of Object.getOwnPropertyNames(window)) {
+            if (/^(__sb|__SB|SteamBooster$|sb$)/.test(key)) try { delete window[key]; } catch (_) {}
           }
           return true;
         })()
@@ -1728,8 +1727,32 @@ class Host:
                 print(f"! stop {sess.role}/{sess.title}: {e}")
             await sess.close()
 
+        known = set(self.sessions)
         await asyncio.gather(*(_one(s) for s in list(self.sessions.values())))
         self.sessions.clear()
+
+        # Menus / popups the host never attached to (relay menu items, checkout popup).
+        async def _untracked(t: dict) -> None:
+            try:
+                async with ws_connect(t["webSocketDebuggerUrl"], max_size=40_000_000, open_timeout=3) as ws:
+                    await ws.send(json.dumps({
+                        "id": 1, "method": "Runtime.evaluate",
+                        "params": {"expression": teardown, "returnByValue": True},
+                    }))
+                    async with asyncio.timeout(3.0):
+                        while json.loads(await ws.recv()).get("id") != 1:
+                            pass
+            except Exception:
+                pass
+
+        try:
+            extra = [
+                t for t in await asyncio.to_thread(list_targets)
+                if t.get("type") == "page" and t.get("webSocketDebuggerUrl") and t["id"] not in known
+            ]
+            await asyncio.gather(*(_untracked(t) for t in extra))
+        except Exception as e:
+            print(f"! stop untracked: {e}")
         print("■ stop: готово")
 
 
