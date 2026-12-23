@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -53,7 +54,7 @@ ALLOWED_NET_HOSTS = {
     "www.jivo.chat",
 }
 
-INJECTOR_VERSION = "1.0.9-linux-host.16"
+INJECTOR_VERSION = "1.0.9-linux-host.17"
 RELAY_SECRET = "linux-relay-sb"
 KEYS_PURCHASE = "__sb_linux_keys_purchase"
 TOPUP_OPEN = "__sb_linux_topup_open"
@@ -447,6 +448,50 @@ def front_bridge_js() -> str:
     }},
   }};
 }})();
+"""
+
+
+# Steam's store top-nav row has a fixed width with overflow:hidden; the brand
+# «Каталог игр» pill pushes the last tab («Особые разделы») under the search box.
+# Collapse the pill to its icon while the row overflows, restore when it fits.
+STORENAV_FIT_JS = r"""
+(() => {
+  if (window.__sb_linux_storenav_fit) return;
+  if (!document.getElementById('__sb_linux_storenav_fit_css')) {
+    const st = document.createElement('style');
+    st.id = '__sb_linux_storenav_fit_css';
+    st.textContent = '[data-booster-storenav-btn][data-sb-compact] .booster-storenav-label{display:none !important}'
+      + '[data-booster-storenav-btn][data-sb-compact]{gap:0 !important}';
+    (document.head || document.documentElement).appendChild(st);
+  }
+  let fullW = 0;
+  const fit = () => {
+    const btn = document.querySelector('[data-booster-storenav-btn]');
+    const row = btn && btn.parentElement;
+    if (!row) return;
+    const compact = btn.hasAttribute('data-sb-compact');
+    if (!compact) {
+      if (row.scrollWidth > row.clientWidth + 1) {
+        fullW = btn.offsetWidth;
+        const label = btn.querySelector('.booster-storenav-label');
+        if (label && !btn.title) btn.title = label.textContent || '';
+        btn.setAttribute('data-sb-compact', '');
+      }
+    } else if (fullW && row.scrollWidth - btn.offsetWidth + fullW <= row.clientWidth) {
+      btn.removeAttribute('data-sb-compact');
+    }
+  };
+  const id = setInterval(fit, 700);
+  window.addEventListener('resize', fit);
+  fit();
+  window.__sb_linux_storenav_fit = {
+    stop() {
+      clearInterval(id);
+      window.removeEventListener('resize', fit);
+      document.getElementById('__sb_linux_storenav_fit_css')?.remove();
+    },
+  };
+})();
 """
 
 
@@ -986,6 +1031,7 @@ class TargetSession:
         elif kind == "web":
             await self.evaluate(ADDFUNDS)
             await self.evaluate(SKINS)
+            await self.evaluate(STORENAV_FIT_JS)
 
         self._injected = True
         print(f"✔ injected {kind} ({self.title})")
@@ -1592,7 +1638,11 @@ class Host:
         print("[SteamBooster Linux Host]")
         print("SharedJSContext = relay; Steam UI = plugins; Store = addfunds.")
         print("Оставь процесс запущенным. Ctrl+C — стоп.")
-        while True:
+        stop = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            loop.add_signal_handler(sig, stop.set)
+        while not stop.is_set():
             try:
                 if not cdp_up():
                     print("! CDP down — ждём Steam…")
@@ -1606,15 +1656,52 @@ class Host:
                 await self.sync_targets()
             except Exception as e:
                 print(f"! loop: {type(e).__name__}: {e}")
-            await asyncio.sleep(2.0)
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=2.0)
+            except asyncio.TimeoutError:
+                pass
+        await self.shutdown()
+
+    async def shutdown(self) -> None:
+        """Roll back framework + plugins in every Steam page before exit (tray «Выйти»)."""
+        print("■ stop: откат инжекта…")
+        teardown = """
+        (() => {
+          try { window.__sb_internal && window.__sb_internal.rollbackAll && window.__sb_internal.rollbackAll(); } catch (_) {}
+          try { window.__sb_internal && window.__sb_internal.teardown && window.__sb_internal.teardown(); } catch (_) {}
+          try { window.__sb_relay_teardown && window.__sb_relay_teardown(); } catch (_) {}
+          try { window.__sb_linux_storenav_fit && window.__sb_linux_storenav_fit.stop(); } catch (_) {}
+          for (const el of document.querySelectorAll('[data-booster-btn],[data-booster-storenav-btn],[data-sb],style[id^="__sb_"]')) {
+            try { el.remove(); } catch (_) {}
+          }
+          for (const key of Object.keys(window)) {
+            if (key.startsWith('__sb_linux_')) try { delete window[key]; } catch (_) {}
+          }
+          for (const key of ['SteamBooster', 'sb', '__sb_internal', '__SB_PLUGINS_MANIFEST__']) {
+            try { delete window[key]; } catch (_) {}
+          }
+          return true;
+        })()
+        """
+
+        async def _one(sess: "TargetSession") -> None:
+            if sess.ws is None:
+                return
+            try:
+                await sess.evaluate(teardown, timeout=3.0)
+                await sess.call("Runtime.removeBinding", {"name": "__sb_native"}, timeout=2.0)
+            except Exception as e:
+                print(f"! stop {sess.role}/{sess.title}: {e}")
+            await sess.close()
+
+        await asyncio.gather(*(_one(s) for s in list(self.sessions.values())))
+        self.sessions.clear()
+        print("■ stop: готово")
 
 
 def main() -> None:
-    try:
-        asyncio.run(Host().run())
-    except KeyboardInterrupt:
-        print("\nОстановлено.")
-        sys.exit(0)
+    asyncio.run(Host().run())
+    print("Остановлено.")
 
 
 if __name__ == "__main__":

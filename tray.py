@@ -76,7 +76,8 @@ def stop_host() -> None:
             os.kill(pid, signal.SIGTERM)
         except OSError:
             pass
-    deadline = time.time() + 3
+    # host rolls back the inject in every Steam page on SIGTERM
+    deadline = time.time() + 8
     while time.time() < deadline and find_host_pids():
         time.sleep(0.1)
     for pid in find_host_pids():
