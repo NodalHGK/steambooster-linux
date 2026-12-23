@@ -38,7 +38,16 @@ CDP_HTTP = "http://127.0.0.1:8080"
 CDP_JSON = f"{CDP_HTTP}/json"
 
 FRAMEWORK = (BASE / "booster-framework-1.0.9.js").read_text("utf-8")
-CHECKOUT = (BASE / "booster-checkout-1.0.16.js").read_text("utf-8")
+# Upstream still routes the popup «ТЕЛЕГРАМ» button through steambalance.cc/c/0eb9,
+# which redirects to the old channel. Point it at the current one.
+TELEGRAM_URL = "https://t.me/steambalance_cc"
+_TG_OLD = "telegram:`${E}/c/0eb9`"
+_checkout_src = (BASE / "booster-checkout-1.0.16.js").read_text("utf-8")
+if _checkout_src.count(_TG_OLD) == 1:
+    _checkout_src = _checkout_src.replace(_TG_OLD, f"telegram:`{TELEGRAM_URL}`")
+else:
+    print("! checkout: telegram url pattern not found — upstream link left as is")
+CHECKOUT = _checkout_src
 ADDFUNDS = (BASE / "booster-addfunds-1.0.12.js").read_text("utf-8")
 RATEACCOUNT = (BASE / "booster-rateaccount-1.0.8.js").read_text("utf-8")
 SKINS = (BASE / "booster-skins-0.1.13.js").read_text("utf-8")
@@ -54,7 +63,7 @@ ALLOWED_NET_HOSTS = {
     "www.jivo.chat",
 }
 
-INJECTOR_VERSION = "1.0.9-linux-host.20"
+INJECTOR_VERSION = "1.0.9-linux-host.21"
 RELAY_SECRET = "linux-relay-sb"
 KEYS_PURCHASE = "__sb_linux_keys_purchase"
 TOPUP_OPEN = "__sb_linux_topup_open"
